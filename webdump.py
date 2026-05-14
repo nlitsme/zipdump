@@ -1,5 +1,9 @@
 #!/usr/bin/python3
 # a tool for hexdumping a section of a large online file.
+
+# TODO: bug when dumping data near end of file.: '302 found -> infinite loop'
+# BUG   webdump -O part.2e13 -o 0x2e130000 -l 0x41530 https://archive.org/download/CD-foongids-1999/991028_1206.BIN
+# OK    webdump -O part.2e17 -o 0x2e170000 -l 0x01530 https://archive.org/download/CD-foongids-1999/991028_1206.BIN
 from __future__ import division, print_function, absolute_import, unicode_literals
 
 import urlstream
@@ -93,6 +97,8 @@ def processstream(args, fh):
 
     chunksize = maxelemsperline * elemsize
 
+    ofh = open(args.output, "wb") if args.output else None
+
     while offset < endofs:
         fh.seek(offset)
         want = min(chunksize, endofs-offset)
@@ -100,7 +106,10 @@ def processstream(args, fh):
         if not chunk:
             break
 
-        print(hexdump(offset, chunk))
+        if ofh:
+            ofh.write(chunk)
+        else:
+            print(hexdump(offset, chunk))
 
         if args.step:
             offset += step
@@ -122,6 +131,7 @@ def main():
     parser.add_argument('-4', action='store_const', dest='elemsize', const=4, help='output as 32 bit dwords')
     parser.add_argument('-2', action='store_const', dest='elemsize', const=2, help='output as 16 bit hwords')
     parser.add_argument('-1', action='store_const', dest='elemsize', const=1, help='output as 8 bit bytes')
+    parser.add_argument('-O', '--output', type=str, help='save data to file')
     parser.add_argument('URLS', type=str, nargs='+', help='The web resources we are interested in.')
     args = parser.parse_args()
 
