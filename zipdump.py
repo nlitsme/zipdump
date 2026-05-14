@@ -8,6 +8,12 @@ Analyze local or remote PKZIP file contents
 
 (C) 2016 Willem Hengeveld  <itsme@xs4all.nl>
 
+TODO:
+ - support processing file from stdin
+ - add summary of total compressed and uncompressed size.
+ - support wildcards as --cat argument
+ - support unzipping nested zips.
+
 """
 
 from __future__ import division, print_function, absolute_import, unicode_literals
@@ -1135,7 +1141,7 @@ def getLFH(fh, pkbaseofs, ent):
     return ent
 
 
-def zipraw(fh, pkbaseofs, ent):
+def zipraw(fh, pkbaseofs, ent, chunksize=0x10000):
     """
     yields the raw data blocks for a file entry.
     """
@@ -1145,7 +1151,7 @@ def zipraw(fh, pkbaseofs, ent):
     fh.seek(lfh.dataOffset)
     nread = 0
     while nread < compsize:
-        want = min(compsize-nread, 0x10000)
+        want = min(compsize-nread, chunksize)
         block = fh.read(want)
         if len(block)==0:
             break
@@ -1443,12 +1449,12 @@ def main():
     parser.add_argument('--debug', action='store_true', help='print stacktrace and exit on exceptions')
     parser.add_argument('--httptrace', action='store_true', help='print http requests and responses to stdout')
     parser.add_argument('--streamdebug', action='store_true', help='debugging the (file|url)stream interface')
-    parser.add_argument('--cat', '-c', type=str, action=MultipleOptions, help='decompress file to stdout')
-    parser.add_argument('--raw', '-p', type=str, action=MultipleOptions, help='print raw compressed file data to stdout')
-    parser.add_argument('--save', '-s', type=str, action=MultipleOptions, help='extract file to the output directory')
+    parser.add_argument('--cat', '-c', type=str, action=MultipleOptions, help='decompress file to stdout', metavar='FILENAME')
+    parser.add_argument('--raw', '-p', type=str, action=MultipleOptions, help='print raw compressed file data to stdout', metavar='FILENAME')
+    parser.add_argument('--save', '-s', type=str, action=MultipleOptions, help='file to extract to the output directory', metavar='FILENAME')
     parser.add_argument('--outputdir', '-d', type=str, help='the output directory, default = curdir', default='.')
     parser.add_argument('--extract', '-e', action='store_true', help='Extract all files')
-    parser.add_argument('--strip', '-j', type=int, help='strip N initial parts from pathnames before saving')
+    parser.add_argument('--strip', '-j', type=int, help='strip N initial parts from pathnames before saving', metavar='COUNT')
     parser.add_argument('--analyze', action='store_true', help='Detailed .zip analysis, finds all PKnnn chunks.')
     parser.add_argument('--preserve', '-P',  action='store_true', help="preserve permissions and timestamps")
     parser.add_argument('--recurse', '-r', action='store_true', help='recurse into directories')
