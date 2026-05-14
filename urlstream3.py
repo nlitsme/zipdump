@@ -75,7 +75,9 @@ class urlstream(object):
         if size is not None:
             size = min(max(size, 0x10000), 0x100000)
 
-        if self.absolutepos < 0:
+        if self.absolutepos is None:
+            self.headers['Range'] = "bytes=-0"
+        elif self.absolutepos < 0:
             # relative to the end of the file
             self.headers['Range'] = "bytes=%d" % self.absolutepos
         elif size is None:
@@ -90,14 +92,14 @@ class urlstream(object):
 
         f = self.doreq('GET')
         if debuglog:
-            print(f.headers)
+            print("next-response:", f.headers)
 
         # note: Content-Range header has actual resulting range.
         # the format of the Content-Range header:
         #
         # Content-Range: bytes (\d+)-(\d+)/(\d+)
         #
-        if self.absolutepos < 0:
+        if self.absolutepos is None or self.absolutepos < 0:
             crange = f.headers.get('Content-Range')
             if crange:
                 m = re.match(r'bytes\s+(\d+)-', crange)
@@ -118,7 +120,7 @@ class urlstream(object):
                 if debuglog: print("read: entire file")
                 f = self.doreq('GET')
                 if debuglog:
-                    print(f.headers)
+                    print("read-response:", f.headers)
                 return f.data
 
             # read until end of file
@@ -155,7 +157,9 @@ class urlstream(object):
         elif whence == SEEK_CUR:
             self.absolutepos += size
         elif whence == SEEK_END and size<=0:
-            self.absolutepos = size
+            # note: use None to indicate relative to end,
+            # to avoid ambiguity with SET:0
+            self.absolutepos = size if size<0 else None
         else:
             raise IOError(EINVAL, "Invalid seek arguments")
 
@@ -166,23 +170,30 @@ class urlstream(object):
 
     def tell(self):
         """ Return the current absolute position. """
-        if self.absolutepos>0:
+        if self.absolutepos is not None and self.absolutepos>=0:
             if debuglog: print("tell -> ", self.absolutepos)
             return self.absolutepos
 
         self.clearrange()
 
-        head_response = self.doreq('HEAD')
+        self.contentLength = None
+        self.headers['Range'] = "bytes=0-0"
+        rsp = self.doreq('GET')
         if debuglog:
-            print(head_response.headers)
+            print("tell-response:", rsp.headers)
+        if r := rsp.headers.get('content-range'):
+            i = r.find('/')
+            if i!=-1:
+                self.contentLength = int(r[i+1:])
+        elif r := rsp.headers.get('content-length'):
+            self.contentLength = int(r)
 
-        if "Content-Length" not in head_response.headers:
-            raise Exception("no content-length")
-
-        self.contentLength = int(head_response.headers.get("Content-Length"))
-
-        self.absolutepos += self.contentLength
-        return self.absolutepos
+        if self.contentLength is not None:
+            if self.absolutepos is None:
+                self.absolutepos = 0
+            self.absolutepos += self.contentLength
+            return self.absolutepos
+        raise Exception("no content-range")
 
     def doreq(self, method):
         """
@@ -193,18 +204,24 @@ class urlstream(object):
         lasterr = None
         for _ in range(4):
             try:
-                return g_pool.request(method, self.url, headers=self.headers)
-            except ConnectionError as err:
-                if debuglog:
-                    print("retrying", err)
-            except urllib3.exceptions.HTTPError as err:
-                if err.code==404:
+                resp = g_pool.request(method, self.url, headers=self.headers)
+                if resp.status//100 == 2:
+                    return resp
+                elif resp.status==404:
                     raise IOError(ENOENT, "Not found")
-                if err.code==416:
+                elif resp.status==416:
                     if debuglog:
                         print("status 416")
                     # outside of content range -> return empty
-                    return err.fp
+                    return resp
+                else:
+                    raise Exception(f"http error {resp.status}")
+
+            except ConnectionError as err:
+                if debuglog:
+                    print("retrying", err)
+                lasterr = err
+            except urllib3.exceptions.HTTPError as err:
                 raise
             except urllib.error.URLError as err:
                 if debuglog:
