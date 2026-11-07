@@ -1,5 +1,4 @@
 #!/usr/bin/python3
-# written by chatgpt GPT-5
 """
 Analyze local or remote PKZIP file contents
 
@@ -24,6 +23,9 @@ import fnmatch
 import argparse
 import shutil
 import tempfile
+from dataclasses import dataclass
+from typing import Iterable, Optional, Tuple
+
 
 if sys.version_info[0] == 2:
     import scandir
@@ -1325,7 +1327,7 @@ def savefile(args, ent, name, data):
     ensure_dirs(os.path.dirname(fullpath))
     for namei in namegenerator(name):
         path = os.path.join(args.outputdir, namei)
-        if not os.path.exists(path):
+        if not os.path.lexists(path):
             break
     if ent.islink():
         os.symlink(b"".join(data).decode('utf-8'), path)
@@ -1523,21 +1525,19 @@ def processfile(args, fh):
 
                 if args.password and ent.flags&1:
                     blks = zip_decrypt(blks, args.password)
-                    if do_cat or do_save:
+                    if do_cat or do_save or args.extract:
                         blks = skipbytes(blks, 12, args)
 
                 if do_cat:
                     sys.stdout.buffer.writelines(zipcat(blks, ent))
                 if do_raw:
                     sys.stdout.buffer.writelines(blks)
-                if do_save:
-                    savefile(args, ent, ent.name, zipcat(blks, ent))
+                if do_save and not ent.isdir():
+                    savefile(args, ent, args.path_editor.edit(ent.name),
+                             zipcat(blks, ent))
 
                 if args.extract and not ent.isdir():
-                    savename = ent.name
-                    if args.strip:
-                        f = ent.name.split('/')
-                        savename = '/'.join(f[args.strip:])
+                    savename = args.path_editor.edit(ent.name)
                     savefile(args, ent, savename, zipcat(blks, ent))
         else:
             ent.loaditems(fh)
@@ -1606,6 +1606,56 @@ def EnumeratePaths(args, paths):
             print("EXCEPTION %s accessing %s" % (e, fn))
 
 
+# Source-to-destination path editing.
+def path_parts(name: str) -> Tuple[str, ...]:
+    """Drop redundant separators and dots, preserving roots and '..'."""
+    name = name.replace("\\", "/")
+    parts = tuple(part for part in name.split("/") if part not in ("", "."))
+    return ("/",) + parts if name.startswith("/") else parts
+
+
+@dataclass(frozen=True)
+class PathRule:
+    source: Tuple[str, ...]
+    destination: Tuple[str, ...]
+
+    @classmethod
+    def parse(cls, expression: str) -> "PathRule":
+        source, separator, destination = expression.partition("=")
+        if not separator or not source or not destination:
+            raise ValueError(
+                "path rule must be FROM=TO; use . for an empty prefix"
+            )
+        return cls(path_parts(source), path_parts(destination))
+
+    def apply(self, parts: Tuple[str, ...]) -> Optional[Tuple[str, ...]]:
+        if parts[: len(self.source)] != self.source:
+            return None
+        return self.destination + parts[len(self.source) :]
+
+
+class PathEditor:
+    """Apply the first matching rule, then strip leading components."""
+
+    def __init__(self, rules: Iterable[PathRule] = (), strip: int = 0):
+        if strip < 0:
+            raise ValueError("strip must be nonnegative")
+        self.rules: Tuple[PathRule, ...] = tuple(rules)
+        self.strip = strip
+
+    def edit(self, name: str) -> str:
+        parts = path_parts(name)
+        for rule in self.rules:
+            mapped = rule.apply(parts)
+            if mapped is not None:
+                parts = mapped
+                break
+        parts = parts[self.strip :]
+        if parts and parts[0] == "/":
+            return "/" + "/".join(parts[1:])
+        return "/".join(parts)
+
+
 def main():
     class MultipleOptions(argparse.Action):
         """
@@ -1633,11 +1683,16 @@ def main():
     parser.add_argument('--streamdebug', action='store_true', help='debugging the (file|url)stream interface')
     outputs = parser.add_mutually_exclusive_group()
     outputs.add_argument('--cat', '-c', type=str, action=MultipleOptions, help='decompress file to stdout', metavar='FILENAME')
-    outputs.add_argument('--raw', '-p', type=str, action=MultipleOptions, help='print raw compressed file data to stdout', metavar='FILENAME')
+    outputs.add_argument('--raw', type=str, action=MultipleOptions, help='print raw compressed file data to stdout', metavar='FILENAME')
     outputs.add_argument('--save', '-s', type=str, action=MultipleOptions, help='file to extract to the output directory', metavar='FILENAME')
     parser.add_argument('--outputdir', '-d', type=str, help='the output directory, default = curdir', default='.')
     outputs.add_argument('--extract', '-e', action='store_true', help='Extract all files')
-    parser.add_argument('--strip', '-j', type=int, help='strip N initial parts from pathnames before saving', metavar='COUNT')
+    parser.add_argument('--map-path', '-m', action='append', default=[],
+                        metavar='FROM=TO',
+                        help='replace a path prefix; first matching rule wins')
+    parser.add_argument(
+        '--strip', '-p', type=int, metavar='COUNT',
+        help='strip N leading components after mapping (save/extract)')
     parser.add_argument('--analyze', action='store_true', help='Detailed .zip analysis, finds all PKnnn chunks.')
     parser.add_argument('--list', action='store_true', help='Readable full scan; indent suspected nested ZIPs')
     parser.add_argument('--preserve', '-P',  action='store_true', help="preserve permissions and timestamps")
@@ -1671,6 +1726,15 @@ def main():
         parser.error('--list cannot be combined with an output mode')
     if args.strip is not None and args.strip < 0:
         parser.error('--strip must be nonnegative')
+
+    try:
+        args.path_editor = PathEditor(
+            (PathRule.parse(rule) for rule in args.map_path), args.strip or 0)
+    except ValueError as exc:
+        parser.error(str(exc))
+    if ((args.map_path or args.strip)
+            and not (args.save or args.extract)):
+        parser.error('--map-path/--strip require --save or --extract')
 
     if args.limit:
         args.limit = int(args.limit, 0)
