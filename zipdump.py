@@ -1,19 +1,13 @@
 #!/usr/bin/python3
+# written by chatgpt GPT-5
 """
 Analyze local or remote PKZIP file contents
 
  * scan entire file for PKxy headers
- * do quick scan by locating EOF header ( with the '-q' option )
+ * do quick scan by locating EOF header (the default)
  * can operate on .zip files from a http://URL
 
 (C) 2016 Willem Hengeveld  <itsme@xs4all.nl>
-
-TODO:
- - support processing file from stdin
- - add summary of total compressed and uncompressed size.
- - support wildcards as --cat argument
- - support unzipping nested zips.
-
 """
 
 from __future__ import division, print_function, absolute_import, unicode_literals
@@ -25,6 +19,11 @@ import datetime
 import zlib
 import itertools
 import errno
+import io
+import fnmatch
+import argparse
+import shutil
+import tempfile
 
 if sys.version_info[0] == 2:
     import scandir
@@ -175,7 +174,7 @@ class EntryBase(object):
             try:
                 return datetime.datetime(year+1980, mon, day)
             except Exception as e:
-                print("error decoding date %d-%d-%d" % (year+1980, mon, day))
+                print("error decoding date %d-%d-%d" % (year+1980, mon, day), file=sys.stderr)
                 return datetime.datetime(1980,1,1)
         def decode_time(tm):
             hour, minute, bisecond = tm>>11, (tm>>5)&63, tm&31
@@ -242,55 +241,58 @@ class FileEntryBase(EntryBase):
         return "+".join(l)
 
     def get_atime(self):
-        return self.atime or self.get_mtime()
+        return self.atime if self.atime is not None else self.get_mtime()
 
     def get_ctime(self):
-        return self.ctime or self.get_mtime()
+        return self.ctime if self.ctime is not None else self.get_mtime()
 
     def get_mtime(self):
-        return self.mtime or self.decodedatetime(self.timestamp).timestamp()
+        return self.mtime if self.mtime is not None else self.decodedatetime(self.timestamp).timestamp()
 
     def updateTimes(self, mtime, atime, ctime):
-        if atime:
-            self.atime = datetime.datetime.fromtimestamp(atime)
-        if mtime:
-            self.mtime = datetime.datetime.fromtimestamp(mtime)
-        if ctime:
-            self.ctime = datetime.datetime.fromtimestamp(ctime)
+        if atime is not None:
+            self.atime = atime
+        if mtime is not None:
+            self.mtime = mtime
+        if ctime is not None:
+            self.ctime = ctime
 
     def processExtra(self):
         o = 0
-        while o+4 <= self.extraLength:
+        while o+4 <= len(self.extra):
             tag, size = struct.unpack_from("<HH", self.extra, o)
             o += 4
             e = o + size
-            if tag == 1: # zip64
-                self.parseZip64(self.extra[o:e])
-            elif tag == 10: # NTFS
-                self.parseNtfs(self.extra[o:e])
-            elif tag == 0x4453: # WinNT binary ACL
-                pass
-            elif tag == 0x5455: # extended timestamp
-                self.parseTimestamp(self.extra[o:e])
-            elif tag == 0x7855: # unix uid, gid
-                self.parseUnixUID(self.extra[o:e])
-            elif tag == 0x7875: # unix uid, gid
-                self.parseUnixUIDNew(self.extra[o:e])
-            elif tag == 0x5855: # info-zip unix
-                self.parseInfoZip(self.extra[o:e])
+            if e > len(self.extra):
+                print('WARNING: truncated ZIP extra field %04x' % tag, file=sys.stderr)
+                break
+            try:
+                if tag == 1: # zip64
+                    self.parseZip64(self.extra[o:e])
+                elif tag == 10: # NTFS
+                    self.parseNtfs(self.extra[o:e])
+                elif tag == 0x5455: # extended timestamp
+                    self.parseTimestamp(self.extra[o:e])
+                elif tag == 0x7855: # unix uid, gid
+                    self.parseUnixUID(self.extra[o:e])
+                elif tag == 0x7875: # unix uid, gid
+                    self.parseUnixUIDNew(self.extra[o:e])
+                elif tag == 0x5855: # info-zip unix
+                    self.parseInfoZip(self.extra[o:e])
+            except (ValueError, struct.error, OverflowError) as exc:
+                print('WARNING: invalid ZIP extra field %04x: %s' % (tag, exc),
+                      file=sys.stderr)
             o = e
 
     def parseUnixUID(self, data):
-        uid = gid = None
-        o = 0
-        if o == 0:
+        if len(data) < 4:
+            print("WARNING: UnixUID: not enough data", file=sys.stderr)
             return
-        if o<4:
-            print("WARNING: UnixUID: not enough data")
-            return
-        uid, gid = struct.unpack_from("<HH", data, 0)
+        self.uid, self.gid = struct.unpack_from("<HH", data, 0)
 
     def parseUnixUIDNew(self, data):
+        if not data:
+            return
         flag, = struct.unpack_from("<B", data, 0)
         uid = gid = None
         o = 1
@@ -305,46 +307,53 @@ class FileEntryBase(EntryBase):
             elif l==4:
                 fmt = "<L"
             elif l==8:
-                fmt = "<!"
+                fmt = "<Q"
             else:
-                print("WARNING: unknown uid size")
+                print("WARNING: unknown uid size", file=sys.stderr)
+                break
+            if o + l > len(data):
+                print("WARNING: truncated uid/gid", file=sys.stderr)
+                break
             value, = struct.unpack_from(fmt, data, o)
             o += l
             if i==0:
-                uid = value
+                self.uid = value
             elif i==1:
-                gid = value
+                self.gid = value
             else:
-                print("WARNING: too many uid values")
+                print("WARNING: too many uid values", file=sys.stderr)
             i += 1
-        pass
 
     def parseTimestamp(self, data):
         atime = mtime = ctime = None
+        if not data:
+            return
         flags, = struct.unpack_from("<B", data, 0)
         o = 1
         if flags&1:
+            if o + 4 > len(data): return
             mtime, = struct.unpack_from("<L", data, o)
             o += 4
-            if o==len(data): return
         if flags&2:
+            if o + 4 > len(data):
+                self.updateTimes(mtime, atime, ctime)
+                return
             atime, = struct.unpack_from("<L", data, o)
             o += 4
-            if o==len(data): return
         if flags&4:
+            if o + 4 > len(data):
+                self.updateTimes(mtime, atime, ctime)
+                return
             ctime, = struct.unpack_from("<L", data, o)
             o += 4
-            if o==len(data): return
-        # TODO: use m, a, c time
         self.updateTimes(mtime, atime, ctime)
 
     def parseInfoZip(self, data):
         atime = mtime = ctime = None
         if len(data)<8:
-            print("WARNING: infozip data < 8 bytes")
+            print("WARNING: infozip data < 8 bytes", file=sys.stderr)
             return
         atime, mtime = struct.unpack_from("<LL", data, 0)
-        # TODO: use atime, mtime
         self.updateTimes(mtime, atime, ctime)
 
     def parseNtfs(self, data):
@@ -361,9 +370,8 @@ class FileEntryBase(EntryBase):
             o += 4
             if tag == 1:
                 if size != 0x18:
-                    print("WARNING: expected NTFS tag#1 of size 24")
+                    print("WARNING: expected NTFS tag#1 of size 24", file=sys.stderr)
                 mtime, atime, ctime = struct.unpack_from("<QQQ", data, o)
-                # TODO: set m, a, c time
                 self.updateTimes(cvWinNTTime(mtime), cvWinNTTime(atime), cvWinNTTime(ctime))
             o += size
 
@@ -373,18 +381,21 @@ class FileEntryBase(EntryBase):
         # note: LFH must contain both, while the direntry may contain one or both.
         if self.originalSize == 0xFFFFFFFF:
             if o+8 > len(data):
-                print("WARNING: not enough data for origsize64")
+                print("WARNING: not enough data for origsize64", file=sys.stderr)
+                return
             self.originalSize64, = struct.unpack_from("<Q", data, o)
             o += 8
         if self.compressedSize == 0xFFFFFFFF:
             if o+8 > len(data):
-                print("WARNING: not enough data for compsize64")
+                print("WARNING: not enough data for compsize64", file=sys.stderr)
+                return
             self.compressedSize64, = struct.unpack_from("<Q", data, o)
             o += 8
         if hasattr(self, 'dataOfs') and self.dataOfs == 0xFFFFFFFF:
             # only for centraldir.
             if o+8 > len(data):
-                print("WARNING: not enough data for dataofs64")
+                print("WARNING: not enough data for dataofs64", file=sys.stderr)
+                return
             self.dataOfs64, = struct.unpack_from("<Q", data, o)
             o += 8
 
@@ -394,6 +405,8 @@ class FileEntryBase(EntryBase):
         # if flags&8 -> value is in data-descriptor(0708) and centraldir
         if self.originalSize64 is not None:
             return self.originalSize64
+        if self.originalSize == 0xFFFFFFFF:
+            return None
         if isinstance(self, CentralDirEntry) or self.flags&8==0:
             return self.originalSize
 
@@ -401,12 +414,16 @@ class FileEntryBase(EntryBase):
         # if flags&8 -> value is in data-descriptor(0708) and centraldir
         if self.compressedSize64 is not None:
             return self.compressedSize64
+        if self.compressedSize == 0xFFFFFFFF:
+            return None
         if isinstance(self, CentralDirEntry) or self.flags&8==0:
             return self.compressedSize
 
     def getDataOfs(self):
         if self.dataOfs64 is not None:
             return self.dataOfs64
+        if self.dataOfs == 0xFFFFFFFF:
+            return None
         return self.dataOfs
 
 """
@@ -423,6 +440,7 @@ class CentralDirEntry(FileEntryBase):
     MagicNumber = b'\x01\x02'
 
     def __init__(self, baseofs, data, ofs):
+        super().__init__()
         self.pkOffset = baseofs + ofs - 4
 
         self.compressedSize64 = None
@@ -475,9 +493,11 @@ class CentralDirEntry(FileEntryBase):
         self.processExtra()
 
     def summary(self):
+        original = self.getOriginalSize()
+        compressed = self.getCompressedSize()
         return "%10d (%5.1f%%)  %s  %08x [%5s] %s" % (
-                self.getOriginalSize(),
-                100.0*self.getCompressedSize()/self.getOriginalSize() if self.getOriginalSize() else 0,
+                original if original is not None else -1,
+                100.0*compressed/original if compressed is not None and original else 0,
                 self.decodedatetime(self.timestamp),
                 self.crc32,
                 self.flagdesc(simple=True),
@@ -525,7 +545,7 @@ class CentralDirEntry(FileEntryBase):
         return True
 
     def havemode(self):
-        return True
+        return (self.createVersion >> 8) == 3 and bool(self.osAttrs >> 16)
 
     def get_mode(self):
         return self.osAttrs >> 16
@@ -533,7 +553,7 @@ class CentralDirEntry(FileEntryBase):
     def isdir(self):
         # for unix: upper 16 bits contain file perms.
         # lower 16 bits: 0 for regular, 16 for directory
-        return (self.osAttrs & 65535) == 16
+        return bool((self.osAttrs & 16) or (self.name and self.name.endswith('/')))
 
     def islink(self):
         # for unix: upper 16 bits contain file perms.
@@ -572,6 +592,7 @@ class LocalFileHeader(FileEntryBase):
     MagicNumber = b'\x03\x04'
 
     def __init__(self, baseofs, data, ofs):
+        super().__init__()
         self.pkOffset = baseofs + ofs - 4
 
         self.compressedSize64 = None
@@ -601,7 +622,7 @@ class LocalFileHeader(FileEntryBase):
             # Note: will fill these in later from the 'XTRA' field.
             self.endOffset = None
         elif self.flags&8==0:
-            ofs += self.compressedSize      #### TODO unknown for zip64 until extra info is read.
+            ofs += self.compressedSize
             self.endOffset = baseofs + ofs
         else:
             self.endOffset = None
@@ -652,7 +673,7 @@ class LocalFileHeader(FileEntryBase):
         r += "\textra offset:           %08x\n" % self.extraOffset
         r += "\t\t%s\n" % binascii.b2a_hex(self.extra)
         r += "\tdata offset:            %08x\n" % self.dataOffset
-        r += "\tend offset:             %08x\n" % self.endOffset
+        r += "\tend offset:             %s\n" % ("%08x" % self.endOffset if self.endOffset is not None else "unknown")
         return r
 
     def havetimes(self):
@@ -746,7 +767,7 @@ class DataDescriptor(EntryBase):
 
     # NOTE: conflict with disk spanning marker
 
-    # TODO: combine this and the LFH to get the sizes.
+    # Signed descriptors can supply the sizes absent from a local file header.
 
     def __init__(self, baseofs, data, ofs):
         self.pkOffset = baseofs + ofs - 4
@@ -974,7 +995,7 @@ def getMarkerClass(typ):
 def findPKHeaders(args, fh):
     """ Scan the entire file for PK headers. """
 
-    def processchunk(o, chunk):
+    def processchunk(o, chunk, previously_scanned):
         n = -1
         while True:
             n = chunk.find(b'PK', n+1)
@@ -985,7 +1006,8 @@ def findPKHeaders(args, fh):
             if n+8 <= len(chunk) and chunk[n+4:n+6] == b'PK' and getDecoderClass(chunk[n+6:n+8]):
                 cls = getMarkerClass(chunk[n+2:n+4])
                 if cls:
-                    yield cls(o, chunk, n+4)
+                    if n + 8 > previously_scanned:
+                        yield cls(o, chunk, n+4)
                     continue
 
             # then try the regular PK tags.
@@ -995,30 +1017,29 @@ def findPKHeaders(args, fh):
                 if hdrEnd > len(chunk):
                     continue
 
-                # todo: skip entries entirely within repeated chunk
-                # if n<64 and hdrEnd>64:
-                #    continue
-
-                yield cls(o, chunk, n+4)
+                if hdrEnd > previously_scanned:
+                    yield cls(o, chunk, n+4)
 
     prev = b''
-    o = 0
-    if args.offset:
-        fh.seek(args.offset, os.SEEK_SET if args.offset >= 0 else os.SEEK_END)
-        o = args.offset
-    while args.length is None or o < args.length:
+    start = args.offset or 0
+    if start < 0:
+        fh.seek(start, os.SEEK_END)
+        start = fh.tell()
+    o = start
+    end = start + args.length if args.length is not None else None
+    while end is None or o < end:
         want = args.chunksize
-        if args.length is not None and want > args.length - o:
-            want = args.length - o
+        if end is not None and want > end - o:
+            want = end - o
         fh.seek(o)
         chunk = fh.read(want)
         if len(chunk) == 0:
             break
-        for ch in processchunk(o-len(prev), prev+chunk):
+        for ch in processchunk(o-len(prev), prev+chunk, len(prev)):
             yield ch
 
         # 64 so all header types would fit, exclusive their variable size parts
-        prev = chunk[-64:]
+        prev = (prev + chunk)[-64:]
         o += len(chunk)
 
 
@@ -1026,17 +1047,17 @@ def quickScanZip(args, fh):
     """
     Do a quick scan of the .zip file, starting by locating the EOD marker.
 
-    args.offset can be updated by this funtion.
+    args.pkbaseofs is updated when a self-extracting prefix is found.
     """
-    # 100 bytes is the smallest .zip possible
+    # An empty ZIP consists only of a 22-byte end-of-central-directory record.
 
     fh.seek(0, os.SEEK_END)
     filesize = fh.tell()
     if filesize==0:
-        print("Empty file")
+        print("Empty file", file=sys.stderr)
         return
-    if filesize<100:
-        print("Zip too small: %d bytes, minimum zip is 100 bytes" % filesize)
+    if filesize<22:
+        print("Zip too small: %d bytes, minimum zip is 22 bytes" % filesize, file=sys.stderr)
         return
 
     # always keep 'eoddata' and 'ofs'  consistent.
@@ -1047,7 +1068,23 @@ def quickScanZip(args, fh):
     fh.seek(ofs, os.SEEK_SET)
     eoddata = fh.read()
 
-    iEND = eoddata.rfind(b'PK'+EndOfCentralDir.MagicNumber)
+    def find_eod(data, base):
+        signature = b'PK' + EndOfCentralDir.MagicNumber
+        candidates = []
+        pos = data.find(signature)
+        while pos >= 0:
+            if pos + 22 <= len(data):
+                comment_length, = struct.unpack_from('<H', data, pos + 20)
+                end = base + pos + 22 + comment_length
+                if end <= filesize:
+                    candidates.append((end == filesize, pos))
+            pos = data.find(signature, pos + 1)
+        exact = [pos for ends_at_eof, pos in candidates if ends_at_eof]
+        # An EOCD signature can occur again inside an archive comment. Prefer
+        # the earliest complete record whose comment reaches the physical EOF.
+        return min(exact) if exact else (max(candidates)[1] if candidates else -1)
+
+    iEND = find_eod(eoddata, ofs)
     if iEND==-1:
         # try with larger chunk
         # 0x10000 + 0x200 = max eod + filecomment + zip64 locator size
@@ -1055,18 +1092,18 @@ def quickScanZip(args, fh):
         fh.seek(ofs, os.SEEK_SET)
         eoddata = fh.read()
 
-        iEND = eoddata.rfind(b'PK'+EndOfCentralDir.MagicNumber)
+        iEND = find_eod(eoddata, ofs)
         if iEND==-1:
-            print("expected PK0506 - probably not a PKZIP file")
+            print("expected PK0506 - probably not a PKZIP file", file=sys.stderr)
             return
 
     eod = EndOfCentralDir(ofs, eoddata, iEND+4)
     yield eod
 
     if eod.endOffset < filesize:
-        print("Extra data after EOD marker: 0x%x bytes" % (filesize - eod.endOffset))
+        print("Extra data after EOD marker: 0x%x bytes" % (filesize - eod.endOffset), file=sys.stderr)
     elif eod.endOffset > filesize:
-        print("Strange: EOD marker after EOF: 0x%x" % (eod.endOffset - filesize))
+        print("Strange: EOD marker after EOF: 0x%x" % (eod.endOffset - filesize), file=sys.stderr)
 
     # we found 'eod32.pkOffset'
     #   when eod32.cdir_ofs != -1
@@ -1094,29 +1131,29 @@ def quickScanZip(args, fh):
             endofs = loc64.eodOffset - ofs
 
         if eoddata[endofs:endofs+4] != b'PK'+Zip64EndOfDir.MagicNumber:
-            print("WARNING: did not find zip64 eod - %s" % binascii.b2a_hex(eoddata[endofs:endofs+4]))
+            print("WARNING: did not find zip64 eod - %s" % binascii.b2a_hex(eoddata[endofs:endofs+4]), file=sys.stderr)
             return
 
         eod = Zip64EndOfDir(ofs, eoddata, endofs+4)
         yield eod
     elif eod.dirOffset == 0xFFFFFFFF:
-        print("WARNING: did not find zip64 locator - %s" % binascii.b2a_hex(eoddata[iEND-20:iEND-16]))
+        print("WARNING: did not find zip64 locator - %s" % binascii.b2a_hex(eoddata[iEND-20:iEND-16]), file=sys.stderr)
         return
 
     if eod.dirOffset != 0xFFFFFFFF:
         if eod.dirOffset + eod.dirSize < eod.pkOffset:
             #print("dir=%x, size=%x, pk=%x, end=%x" % (eod.dirOffset, eod.dirSize, eod.pkOffset, eod.endOffset))
-            print("Extra data before the start of the file: 0x%x bytes" % (eod.pkOffset - (eod.dirOffset + eod.dirSize)))
-            args.offset = eod.pkOffset - (eod.dirOffset + eod.dirSize)
+            print("Extra data before the start of the file: 0x%x bytes" % (eod.pkOffset - (eod.dirOffset + eod.dirSize)), file=sys.stderr)
+            args.pkbaseofs = eod.pkOffset - (eod.dirOffset + eod.dirSize)
         elif eod.dirOffset + eod.dirSize > eod.pkOffset:
-            print("Strange: directory overlaps with the EOD marker by %d bytes" % ((eod.dirOffset + eod.dirSize) - eod.pkOffset))
+            print("Strange: directory overlaps with the EOD marker by %d bytes" % ((eod.dirOffset + eod.dirSize) - eod.pkOffset), file=sys.stderr)
 
     dirofs = eod.pkOffset - eod.dirSize
     for _ in range(eod.thisDiskNrEntries):
         fh.seek(dirofs)
         dirdata = fh.read(46)
         if dirdata[:4] != b'PK' + CentralDirEntry.MagicNumber:
-            print("expected PK0102")
+            print("expected PK0102", file=sys.stderr)
             return
         dirent = CentralDirEntry(dirofs, dirdata, 4)
 
@@ -1141,12 +1178,53 @@ def getLFH(fh, pkbaseofs, ent):
     return ent
 
 
+def resolveDataDescriptor(fh, ent):
+    """Recover sizes from a signed data descriptor for an LFH with bit 3 set."""
+    fh.seek(0, os.SEEK_END)
+    filesize = fh.tell()
+    pos = ent.dataOffset
+    overlap = b''
+    while pos < filesize:
+        fh.seek(pos)
+        data = fh.read(min(0x10000, filesize - pos))
+        if not data:
+            break
+        chunk = overlap + data
+        base = pos - len(overlap)
+        i = chunk.find(b'PK\x07\x08')
+        while i >= 0:
+            marker = base + i
+            fh.seek(marker + 4)
+            values = fh.read(20)
+            if len(values) >= 12:
+                crc, compressed, original = struct.unpack_from('<LLL', values)
+                descriptor_size = 16
+                if compressed != marker - ent.dataOffset and len(values) >= 20:
+                    crc, compressed, original = struct.unpack_from('<LQQ', values)
+                    descriptor_size = 24
+                if compressed == marker - ent.dataOffset:
+                    ent.crc32 = crc
+                    ent.compressedSize64 = compressed
+                    ent.originalSize64 = original
+                    ent.endOffset = marker + descriptor_size
+                    return
+            i = chunk.find(b'PK\x07\x08', i + 1)
+        overlap = chunk[-3:]
+        pos += len(data)
+    raise ValueError('no usable signed data descriptor for %s' % ent.name)
+
+
 def zipraw(fh, pkbaseofs, ent, chunksize=0x10000):
     """
     yields the raw data blocks for a file entry.
     """
     lfh = getLFH(fh, pkbaseofs, ent)
-    compsize = lfh.getCompressedSize() or ent.getCompressedSize()
+    compsize = lfh.getCompressedSize()
+    if compsize is None:
+        compsize = ent.getCompressedSize()
+    if compsize is None:
+        resolveDataDescriptor(fh, lfh)
+        compsize = lfh.getCompressedSize()
 
     fh.seek(lfh.dataOffset)
     nread = 0
@@ -1169,13 +1247,12 @@ def blockdump(baseofs, blks, limit):
     else:
         e = None
     for blk in blks:
-        want = o+len(blk)
-        if e and want>e:
-            want = e
+        want = min(len(blk), e-o) if e is not None else len(blk)
+        if want <= 0:
+            break
         print("%08x: %s" % (o, binascii.b2a_hex(blk[:want])))
-        o += len(blk)
-
-        if e and o >= e:
+        o += want
+        if e is not None and o >= e:
             break
 
 
@@ -1193,7 +1270,7 @@ def zipcat(blks, ent):
     elif ent.method==0:
         yield from blks
     else:
-        print("unknown compression method")
+        raise NotImplementedError('unknown ZIP compression method %d' % ent.method)
 
 
 def namegenerator(name):
@@ -1225,36 +1302,19 @@ def is_subdir(basedir, path):
     return absbase == os.path.commonpath([absbase, abspath])
 
 def ensure_dirs(dirpath):
-    cur = '/' if os.path.isabs(dirpath) else None
-    for p in dirpath.split('/'):
-        if cur is None:
-            todo = p
-        else:
-            todo = os.path.join(cur, p)
-        for _ in range(2):
-            try:
-                os.stat(todo)
-            except OSError as e:
-                # optionally update p
-                if e.errno == errno.ENAMETOOLONG :
-                    p = md5_hex(p.encode('utf-8'))
-                elif e.errno == errno.ENOENT:
-                    os.mkdir(todo)
-                else:
-                    raise e
-            break
-
-        if cur is None:
-            cur = p
-        else:
-            cur = os.path.join(cur, p)
-
-    return cur
+    os.makedirs(dirpath, exist_ok=True)
+    return dirpath
 
 def savefile(args, ent, name, data):
     """
     Saves all data from the `data` generator to the specified file.
     """
+    if not name or name.endswith('/'):
+        return
+    # Shorten oversized filename components. A whole path can also exceed an OS
+    # limit (for example Windows MAX_PATH); component hashing does not fix that.
+    name = '/'.join(md5_hex(part) if len(os.fsencode(part)) > 255 else part
+                    for part in name.split('/'))
     fullpath = os.path.join(args.outputdir, name)
 
     if not is_subdir(args.outputdir, fullpath):
@@ -1262,29 +1322,21 @@ def savefile(args, ent, name, data):
             raise Exception("path tries to escape outputdir")
         print("WARNING: path tries to escape outputdir: ", fullpath)
 
-    # todo: handle too-long basedir path components.
     ensure_dirs(os.path.dirname(fullpath))
     for namei in namegenerator(name):
-        if len(namei)>255:
-            namei = md5_hex(namei)
         path = os.path.join(args.outputdir, namei)
         if not os.path.exists(path):
             break
-    try:
-        if ent.islink():
-            os.symlink(b"".join(data).decode('utf-8'), path)
-        else:
-            with open(path, "wb") as fh:
-                fh.writelines(data)
-    except OSError as e:
-        if args.debug:
-            raise
-        print("WARNING: %s" % e)
-        return
+    if ent.islink():
+        os.symlink(b"".join(data).decode('utf-8'), path)
+    else:
+        with open(path, "wb") as fh:
+            fh.writelines(data)
 
     if args.preserve and ent.havetimes():
-        os.utime(path, (ent.get_atime(), ent.get_mtime()))
-    if args.preserve and ent.havemode():
+        os.utime(path, (ent.get_atime(), ent.get_mtime()),
+                 follow_symlinks=not ent.islink())
+    if args.preserve and ent.havemode() and not ent.islink():
         os.chmod(path, ent.get_mode())
 
 
@@ -1293,10 +1345,143 @@ def getbytes(fh, ofs, size):
     return fh.read(size)
 
 
+def listAnalyzed(args, fh, depth=0):
+    """List every recognizable PK record and indent ZIPs stored inside members.
+
+    Deflated members with ZIP-like names are unpacked up to 32 MiB and scanned
+    recursively. Offsets in those indented sections refer to the unpacked ZIP.
+    """
+    if depth > 3:
+        print('%s(nesting limit reached)' % ('  ' * depth))
+        return
+    scanargs = argparse.Namespace(offset=args.offset if depth == 0 else 0,
+                                  length=args.length if depth == 0 else None,
+                                  chunksize=args.chunksize)
+    entries = list(findPKHeaders(scanargs, fh))
+    for ent in entries:
+        try:
+            ent.loaditems(fh)
+        except (OSError, ValueError, struct.error, UnicodeError) as exc:
+            ent.loadError = str(exc)
+
+    locals_ = [e for e in entries if isinstance(e, LocalFileHeader)]
+    descriptors = [e for e in entries if isinstance(e, DataDescriptor)]
+    for ent in locals_:
+        if ent.getCompressedSize() is None:
+            for desc in descriptors:
+                if desc.pkOffset == ent.dataOffset + desc.compSize:
+                    ent.compressedSize64 = desc.compSize
+                    ent.originalSize64 = desc.uncompSize
+                    ent.endOffset = desc.endOffset
+                    break
+
+    zip_suffixes = ('.zip', '.jar', '.apk', '.docx', '.xlsx', '.pptx', '.odt', '.epub')
+    nested = set()
+    containers = []
+    for ent in locals_:
+        packed = ent.getCompressedSize()
+        if not ent.name:
+            continue
+        by_name = ent.name.lower().endswith(zip_suffixes)
+        if packed is None or (ent.flags & 1):
+            if by_name:
+                nested.add(ent.pkOffset)
+            continue
+        if ent.method == 0:
+            fh.seek(ent.dataOffset)
+            signature = fh.read(4)
+            if signature in (b'PK\x03\x04', b'PK\x05\x06', b'PK\x07\x08'):
+                nested.add(ent.pkOffset)
+                containers.append((ent.dataOffset, ent.dataOffset + packed))
+            elif by_name:
+                nested.add(ent.pkOffset)
+        elif ent.method == 8:
+            signature = b''
+            if packed <= 32 * 1024 * 1024:
+                try:
+                    fh.seek(ent.dataOffset)
+                    prefix = fh.read(min(packed, 4096))
+                    signature = zlib.decompressobj(-15).decompress(prefix, 4)
+                except zlib.error:
+                    pass
+            if signature in (b'PK\x03\x04', b'PK\x05\x06') or by_name:
+                nested.add(ent.pkOffset)
+
+    total_packed = total_unpacked = 0
+    def outside_nested(ent):
+        return not any(start <= ent.pkOffset < end for start, end in containers)
+    files = [e for e in entries if isinstance(e, CentralDirEntry) and outside_nested(e)]
+    if not files:
+        files = [e for e in locals_ if outside_nested(e)]
+    for ent in files:
+        total_packed += ent.getCompressedSize() or 0
+        total_unpacked += ent.getOriginalSize() or 0
+
+    names = {LocalFileHeader: 'LFH', CentralDirEntry: 'CD',
+             EndOfCentralDir: 'EOD', Zip64EndOfDir: 'EOD64',
+             Zip64EndOfDirLocator: 'LOC64', DataDescriptor: 'DESC'}
+    for ent in entries:
+        nesting = sum(start <= ent.pkOffset < end for start, end in containers)
+        indent = '  ' * (depth + nesting)
+        kind = names.get(type(ent), type(ent).__name__)
+        if isinstance(ent, (CentralDirEntry, LocalFileHeader)):
+            packed = ent.getCompressedSize()
+            unpacked = ent.getOriginalSize()
+            size = '%s/%s' % ('?' if packed is None else packed,
+                               '?' if unpacked is None else unpacked)
+            label = '%08x  %-5s  %6s  m=%-2d  %s' % (
+                ent.pkOffset, kind, size, ent.method, ent.name or '(unreadable name)')
+            if ent.pkOffset in nested:
+                label += '  [possible nested ZIP]'
+        elif isinstance(ent, DataDescriptor):
+            label = '%08x  DESC   %d/%d  crc=%08x' % (
+                ent.pkOffset, ent.compSize, ent.uncompSize, ent.crc)
+        elif isinstance(ent, (EndOfCentralDir, Zip64EndOfDir)):
+            label = '%08x  %-5s  %d entries, directory %d bytes' % (
+                ent.pkOffset, kind, ent.totalNrEntries, ent.dirSize)
+        else:
+            label = '%08x  %s' % (ent.pkOffset, kind)
+        if hasattr(ent, 'loadError'):
+            label += '  [invalid: %s]' % ent.loadError
+        print(indent + label)
+
+        # A stored nested ZIP is already visible in the physical scan above.
+        if (isinstance(ent, LocalFileHeader) and ent.pkOffset in nested and
+                ent.method == 8 and not (ent.flags & 1)):
+            limit = 32 * 1024 * 1024
+            packed = ent.getCompressedSize()
+            unpacked = ent.getOriginalSize()
+            if packed is None or packed > limit or (unpacked is not None and unpacked > limit):
+                print(indent + '  (nested contents exceed 32 MiB inspection limit)')
+                continue
+            try:
+                decoder = zlib.decompressobj(-15)
+                content = bytearray()
+                for block in zipraw(fh, 0, ent):
+                    content.extend(decoder.decompress(block, limit + 1 - len(content)))
+                    if len(content) > limit or decoder.unconsumed_tail:
+                        raise ValueError('nested contents exceed 32 MiB inspection limit')
+                content.extend(decoder.flush())
+                if len(content) > limit:
+                    raise ValueError('nested contents exceed 32 MiB inspection limit')
+                if content[:4] in (b'PK\x03\x04', b'PK\x05\x06'):
+                    listAnalyzed(args, io.BytesIO(content), depth + nesting + 1)
+                else:
+                    print(indent + '  (content does not start with a ZIP header)')
+            except (OSError, ValueError, zlib.error) as exc:
+                print(indent + '  (cannot inspect nested ZIP: %s)' % exc)
+    print('%sTotal: %d files, %d packed bytes, %d unpacked bytes' % (
+        '  ' * depth, len(files), total_packed, total_unpacked))
+
+
 def processfile(args, fh):
     """ Process one opened file / url. """
     if args.streamdebug:
         fh = DebugStream(fh)
+    args.pkbaseofs = args.offset or 0
+    if args.list:
+        listAnalyzed(args, fh)
+        return
     if args.analyze:
         scanner = findPKHeaders(args, fh)
     else:
@@ -1308,7 +1493,7 @@ def processfile(args, fh):
         """
         if not arglist:
             return False
-        return '*' in arglist or  ent.name in arglist
+        return any(fnmatch.fnmatchcase(ent.name, pattern) for pattern in arglist)
 
     if args.verbose and not (args.cat or args.raw or args.save):
         print("   0304            need flgs  mth    stamp  --crc-- compsize fullsize nlen xlen      namofs     xofs   datofs   endofs")
@@ -1330,12 +1515,11 @@ def processfile(args, fh):
                 do_save= checkarg(args.save, ent)
 
                 if (do_cat or do_raw) and not args.quiet:
-                    # TODO: add option to omit this line, so i can pipe directly to another tool.
                     print("\n===> " + ent.name + " <===\n")
 
                 sys.stdout.flush()
 
-                blks = zipraw(fh, args.offset or 0, ent)   # note that this is a generator.
+                blks = zipraw(fh, args.pkbaseofs, ent)   # note that this is a generator.
 
                 if args.password and ent.flags&1:
                     blks = zip_decrypt(blks, args.password)
@@ -1371,7 +1555,7 @@ def processfile(args, fh):
             if args.verbose>1 and hasattr(ent, "comment") and ent.comment:
                 print("%08x: CMT: %s" % (ent.commentOffset, binascii.b2a_hex(getbytes(fh, ent.commentOffset, ent.commentLength))))
             if args.dumpraw and isinstance(ent, LocalFileHeader):
-                blks = zipraw(fh, args.offset or 0, ent)
+                blks = zipraw(fh, args.pkbaseofs, ent)
                 if args.password and ent.flags&1:
                     blks = list(blks)    # change generator into a list
                     blockdump(ent.dataOffset, blks, args.limit)
@@ -1423,8 +1607,6 @@ def EnumeratePaths(args, paths):
 
 
 def main():
-    import argparse
-
     class MultipleOptions(argparse.Action):
         """
         Helper class for supporting multiple options of the same name with argparse.
@@ -1447,22 +1629,24 @@ def main():
     parser.add_argument('--verbose', '-v', action='count', default=0, help='-v: print headers, -vv: print extra')
     parser.add_argument('--quiet', '-q', action='store_true', help="don't print filenames")
     parser.add_argument('--debug', action='store_true', help='print stacktrace and exit on exceptions')
-    parser.add_argument('--httptrace', action='store_true', help='print http requests and responses to stdout')
+    parser.add_argument('--httptrace', action='store_true', help='print http requests and responses to stderr')
     parser.add_argument('--streamdebug', action='store_true', help='debugging the (file|url)stream interface')
-    parser.add_argument('--cat', '-c', type=str, action=MultipleOptions, help='decompress file to stdout', metavar='FILENAME')
-    parser.add_argument('--raw', '-p', type=str, action=MultipleOptions, help='print raw compressed file data to stdout', metavar='FILENAME')
-    parser.add_argument('--save', '-s', type=str, action=MultipleOptions, help='file to extract to the output directory', metavar='FILENAME')
+    outputs = parser.add_mutually_exclusive_group()
+    outputs.add_argument('--cat', '-c', type=str, action=MultipleOptions, help='decompress file to stdout', metavar='FILENAME')
+    outputs.add_argument('--raw', '-p', type=str, action=MultipleOptions, help='print raw compressed file data to stdout', metavar='FILENAME')
+    outputs.add_argument('--save', '-s', type=str, action=MultipleOptions, help='file to extract to the output directory', metavar='FILENAME')
     parser.add_argument('--outputdir', '-d', type=str, help='the output directory, default = curdir', default='.')
-    parser.add_argument('--extract', '-e', action='store_true', help='Extract all files')
+    outputs.add_argument('--extract', '-e', action='store_true', help='Extract all files')
     parser.add_argument('--strip', '-j', type=int, help='strip N initial parts from pathnames before saving', metavar='COUNT')
     parser.add_argument('--analyze', action='store_true', help='Detailed .zip analysis, finds all PKnnn chunks.')
+    parser.add_argument('--list', action='store_true', help='Readable full scan; indent suspected nested ZIPs')
     parser.add_argument('--preserve', '-P',  action='store_true', help="preserve permissions and timestamps")
     parser.add_argument('--recurse', '-r', action='store_true', help='recurse into directories')
     parser.add_argument('--skiplinks', '-L', action='store_true', help='skip symbolic links')
     parser.add_argument('--allowdotdot', action='store_true', help='allow paths to walk outside of output directory.')
 
     parser.add_argument('--offset', '-o', type=str, help='start processing at offset')
-    parser.add_argument('--length', '-l', type=str, help='max length of data to process')
+    parser.add_argument('--length', '-l', type=str, help='number of bytes to scan from --offset')
     parser.add_argument('--chunksize', type=str, default="0x100000")
     parser.add_argument('--pretty', action='store_true', help='make output easier to read')
     parser.add_argument('--dumpraw', action='store_true', help='hexdump raw compressed data')
@@ -1479,6 +1663,14 @@ def main():
     if args.offset is not None: args.offset = int(args.offset, 0)
     if args.length is not None: args.length = int(args.length, 0)
     if args.chunksize is not None: args.chunksize = int(args.chunksize, 0)
+    if args.chunksize <= 0:
+        parser.error('--chunksize must be positive')
+    if args.length is not None and args.length < 0:
+        parser.error('--length must be nonnegative')
+    if args.list and (args.cat or args.raw or args.save or args.extract):
+        parser.error('--list cannot be combined with an output mode')
+    if args.strip is not None and args.strip < 0:
+        parser.error('--strip must be nonnegative')
 
     if args.limit:
         args.limit = int(args.limit, 0)
@@ -1490,6 +1682,7 @@ def main():
     elif args.password:
         args.password = args.password.encode('utf-8')
 
+    had_error = False
     if args.FILES:
         for fn in EnumeratePaths(args, args.FILES):
 
@@ -1524,9 +1717,15 @@ def main():
             except Exception as e:
                 if args.debug:
                     raise
-                print("WARNING: %s" % e)
+                print("WARNING: %s" % e, file=sys.stderr)
+                had_error = True
     else:
-        processfile(args, sys.stdin.buffer)
+        with tempfile.TemporaryFile() as stream:
+            shutil.copyfileobj(sys.stdin.buffer, stream)
+            stream.seek(0)
+            processfile(args, stream)
+    if had_error:
+        sys.exit(1)
 
 
 if __name__ == '__main__':
