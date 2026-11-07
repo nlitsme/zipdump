@@ -1,5 +1,32 @@
-# written by chatgpt GPT-6
-"""urllib3 transport for the seekable HTTP stream in urlstream.py."""
+"""
+urlstream3 wraps a web resource in a stream-like object supporting read, seek,
+tell, and 'with'. Use urlstream3.open as a read-only replacement for file.open.
+
+Usage:
+
+    import os
+    import urlstream3
+
+    with urlstream3.open("http://example.com/largezip.zip") as fh:
+        fh.seek(-22, os.SEEK_END)
+        data = fh.read(22)
+        print(data)
+
+Custom request headers:
+
+    with urlstream3.open(url, headers={"X-Example": "value"}) as fh:
+        data = fh.read(100)
+
+Only reading is supported: mode may be None, 'r', or 'rb'. read() reads through
+EOF; seek uses os.SEEK_SET, os.SEEK_CUR, or os.SEEK_END and returns an absolute
+position. Reads and seeks after closing raise ValueError.
+
+By default, servers that ignore byte ranges are downloaded once into a temporary
+file. Pass require_ranges=True to refuse that fallback. Pass read_ahead=False
+for exact bounded requests rather than buffered reads. trace=True logs requests.
+
+(C) 2024 Willem Hengeveld <itsme@xs4all.nl>
+"""
 import errno
 import urllib3
 
@@ -37,7 +64,11 @@ class urlstream(RangeStream):
 
 def open(url, mode=None, trace=False, headers=None, *, require_ranges=False,
          read_ahead=True):
-    """Open an HTTP URL as a seekable binary stream."""
+    """Open a URL with optional custom headers and request tracing.
+
+    mode is accepted for file.open-style calls: None, 'r', and 'rb' only.
+    require_ranges refuses full-download fallback; read_ahead controls buffering.
+    """
     if mode not in (None, 'r', 'rb'):
         raise ValueError('urlstream3 is read-only')
     url, headers = normalize_url(url, headers)
