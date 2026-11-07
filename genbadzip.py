@@ -1,6 +1,4 @@
-import struct
-import crcmod.predefined
-crc32 = crcmod.predefined.mkPredefinedCrcFun('crc-32')
+#!/usr/bin/env python3
 """
 Construct zip files with various kinds of bad behaviour.
 
@@ -10,24 +8,38 @@ Current:
       - paths pointing to symlinks.
 """
 
+import struct
+from typing import Callable, Iterator, List
+
+import crcmod.predefined
+
+crc32 = crcmod.predefined.mkPredefinedCrcFun("crc-32")
+
+
 def getdottedpath(i):
     p = ""
     while i:
-        p += "/" + "." * (i%3)
+        p += "/" + "." * (i % 3)
         i //= 3
-    return p[1:] or '/'
+    return p[1:] or "/"
+
 
 class Writer:
     def __init__(self, fh):
         self.fh = fh
+
     def tell(self):
         return self.fh.tell()
+
     def write(self, data):
         self.fh.write(data)
+
     def write16le(self, val):
         self.write(struct.pack("<H", val))
+
     def write32le(self, val):
         self.write(struct.pack("<L", val))
+
 
 class FileEnt:
     def __init__(self, name, data):
@@ -36,59 +48,66 @@ class FileEnt:
         self.crc = crc32(data)
         self.xattr = b""
         self.islink = False
+        self.dataptr = 0
 
     def encode(self, w):
         w.write(b"PK\x03\x04")
         w.write16le(10)  # need
-        w.write16le(0)   # flags
-        w.write16le(0)   # method
-        w.write32le(0x571658d4) # stamp
+        w.write16le(0)  # flags
+        w.write16le(0)  # method
+        w.write32le(0x571658D4)  # stamp
         w.write32le(self.crc)
-        w.write32le(len(self.data)) # compsize
-        w.write32le(len(self.data)) # fullsize
-        w.write16le(len(self.name))   # namelen
-        w.write16le(len(self.xattr))   # xlen
+        w.write32le(len(self.data))  # compsize
+        w.write32le(len(self.data))  # fullsize
+        w.write16le(len(self.name))  # namelen
+        w.write16le(len(self.xattr))  # xlen
         w.write(self.name)
         w.write(self.xattr)
         w.write(self.data)
+
 
 class DirEnt:
     def __init__(self, name, crc, datalen):
         self.name = name
         self.crc = crc
         self.datalen = datalen
-        self.osattr = 0o100644<<16
+        self.dataptr = 0
+        self.osattr = 0o100644 << 16
         self.xattr = b""
+
     def makedir(self):
-        self.osattr = (0o040755<<16)  + 0x10
+        self.osattr = (0o040755 << 16) + 0x10
+
     def makelink(self):
-        self.osattr = 0o120777<<16
+        self.osattr = 0o120777 << 16
 
     def encode(self, w):
         w.write(b"PK\x01\x02")
-        w.write16le(0x31e)  # crea
+        w.write16le(0x31E)  # crea
         w.write16le(10)  # need
-        w.write16le(0)   # flags
-        w.write16le(0)   # method
-        w.write32le(0x571658d4) # stamp
+        w.write16le(0)  # flags
+        w.write16le(0)  # method
+        w.write32le(0x571658D4)  # stamp
         w.write32le(self.crc)
-        w.write32le(self.datalen) # compsize
-        w.write32le(self.datalen) # fullsize
-        w.write16le(len(self.name))   # namelen
-        w.write16le(len(self.xattr))   # xlen
-        w.write16le(0)   # clen
-        w.write16le(0)   # dsk0
-        w.write16le(0)   # atr
+        w.write32le(self.datalen)  # compsize
+        w.write32le(self.datalen)  # fullsize
+        w.write16le(len(self.name))  # namelen
+        w.write16le(len(self.xattr))  # xlen
+        w.write16le(0)  # clen
+        w.write16le(0)  # dsk0
+        w.write16le(0)  # atr
         w.write32le(self.osattr)
         w.write32le(self.dataptr)
         w.write(self.name)
         w.write(self.xattr)
+
 
 class EODEnt:
     def __init__(self, nrentries, dirsize, diroffset):
         self.nrentries = nrentries
         self.dirsize = dirsize
         self.diroffset = diroffset
+
     def encode(self, w):
         w.write(b"PK\x05\x06")
         w.write16le(0)  # diskid
@@ -99,23 +118,25 @@ class EODEnt:
         w.write32le(self.diroffset)
         w.write16le(0)  # comment size
 
+
 class Zipfile:
     def __init__(self):
-        self.entries = []
+        self.entries: List[FileEnt] = []
+
     def addfile(self, name, src):
-        if type(src)==bytes:
+        if type(src) is bytes:
             data = src
-        elif type(src)==str:
-            data = src.encode('utf-8')
-        elif hasattr(src, 'read'):
+        elif type(src) is str:
+            data = src.encode("utf-8")
+        elif hasattr(src, "read"):
             data = src.read()
         else:
             raise Exception(f"dont know how to read {src}")
 
-        self.entries.append(FileEnt(name.encode('utf-8'), data))
+        self.entries.append(FileEnt(name.encode("utf-8"), data))
 
     def addsymlink(self, name, dst):
-        e = FileEnt(name.encode('utf-8'), dst.encode('utf-8'))
+        e = FileEnt(name.encode("utf-8"), dst.encode("utf-8"))
         e.islink = True
         self.entries.append(e)
 
@@ -132,7 +153,7 @@ class Zipfile:
                 de.makelink()
             de.encode(w)
         dirend = w.tell()
-        eod = EODEnt(len(self.entries), dirend-dirofs, dirofs)
+        eod = EODEnt(len(self.entries), dirend - dirofs, dirofs)
         eod.encode(w)
 
 
@@ -150,33 +171,34 @@ def oldmakezip(zipfilename):
         p = getdottedpath(i)
         z.addfile(f"{p}/badfile_2{i:02d}.txt", b"")
 
-    for l in range(230, 270):
+    for length in range(230, 270):
         # long filename
-        z.addfile(f"{l+3+4}{'x'*l}.txt", b"")
+        z.addfile(f"{length + 3 + 4}{'x' * length}.txt", b"")
         # long dirname
-        z.addfile(f"{l+3}{'y'*l}/x.txt", b"")
+        z.addfile(f"{length + 3}{'y' * length}/x.txt", b"")
 
     with open(zipfilename, "wb") as fh:
         z.save(Writer(fh))
 
-def zipgenerators():
+
+def zipgenerators() -> Iterator[Callable[[Zipfile], None]]:
     for i in range(27):
         # create symlinks
         yield lambda z: z.addsymlink(f"s{i:02d}", getdottedpath(i))
 
     for i in range(27):
         # file in symlinked dir
-        yield lambda z:z.addfile(f"s{i:02d}/badfile_1{i:02d}.txt", b"")
+        yield lambda z: z.addfile(f"s{i:02d}/badfile_1{i:02d}.txt", b"")
 
         # file with dotted path directly
         p = getdottedpath(i)
-        yield lambda z:z.addfile(f"{p}/badfile_2{i:02d}.txt", b"")
+        yield lambda z: z.addfile(f"{p}/badfile_2{i:02d}.txt", b"")
 
-    for l in range(230, 270):
+    for length in range(230, 270):
         # long filename
-        yield lambda z:z.addfile(f"{l+3+4}{'x'*l}.txt", b"")
+        yield lambda z: z.addfile(f"{length + 3 + 4}{'x' * length}.txt", b"")
         # long dirname
-        yield lambda z:z.addfile(f"{l+3}{'y'*l}/x.txt", b"")
+        yield lambda z: z.addfile(f"{length + 3}{'y' * length}/x.txt", b"")
 
 
 def makezip(zipfilename):
@@ -199,5 +221,6 @@ def main():
     makezip("escapedzip.zip")
     makezips("esc")
 
-if __name__=='__main__':
+
+if __name__ == "__main__":
     main()
