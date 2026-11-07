@@ -1,15 +1,12 @@
 #!/usr/bin/python3
+# written by chatgpt GPT-5
 # a tool for hexdumping a section of a large online file.
 
-# TODO: bug when dumping data near end of file.: '302 found -> infinite loop'
-# BUG   webdump -O part.2e13 -o 0x2e130000 -l 0x41530 https://archive.org/download/CD-foongids-1999/991028_1206.BIN
-# OK    webdump -O part.2e17 -o 0x2e170000 -l 0x01530 https://archive.org/download/CD-foongids-1999/991028_1206.BIN
 from __future__ import division, print_function, absolute_import, unicode_literals
 
 import urlstream
 import argparse
 import os
-import struct
 
 def streamsize(fh):
     fh.seek(0, os.SEEK_END)
@@ -37,11 +34,12 @@ def processstream(args, fh):
     step = args.step
     maxelemsperline = args.width
     elemsize = args.elemsize or 1
+    datasize = streamsize(fh)
 
     if maxelemsperline is None:
         linewidth = 110
 
-        ofsneeded = 8   # todo: make depend on filesize
+        ofsneeded = max(8, len('%x' % datasize))
         extrawidth = 2  # ': '
         elemwidth = 0
         if args.with_hexdump:
@@ -65,39 +63,38 @@ def processstream(args, fh):
 #  81 / 115 oooooooo: dddddddd dddddddd dddddddd dddddddd dddddddd dddddddd dddddddd dddddddd  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 
 
-    ifmt = { 1:"B", 2:"H", 4:"L", 8:"Q" }
-    infmt = "<%d" + ifmt[elemsize]
     outfmt = "%" + "%03dx" % (elemsize*2)
-
-    datasize = streamsize(fh)
 
     if endofs is not None and endofs < 0:
         endofs += datasize
-    if length is not None and length < 0:
-        length += datasize
     if offset is not None and offset < 0:
         offset += datasize
 
     if endofs is None and length is None:
         endofs = datasize
     if endofs is None:
-        endofs = offset + length
+        endofs = (datasize + length) if length < 0 else offset + length
+    if offset < 0:
+        raise ValueError('offset precedes beginning of file')
 
     def hexdump(offset, data):
         items = []
         items.append("%08x: " % offset)
         if args.with_hexdump:
-            items.append(" ".join(outfmt % _ for _ in struct.unpack(infmt % (len(data)//elemsize), data)).ljust(hexwidth))
+            words = []
+            for i in range(0, len(data), elemsize):
+                word = data[i:i + elemsize]
+                words.append(outfmt % int.from_bytes(word, 'little') if len(word) == elemsize
+                             else word.hex() + ' (partial)')
+            items.append(" ".join(words).ljust(hexwidth))
         if args.with_hexdump and args.with_ascdump:
             items.append("  ")
         if args.with_ascdump:
-            items.append("".join(ascchr(_) for _ in struct.unpack("%dB" % len(data), data)).ljust(ascwidth))
+            items.append("".join(ascchr(_) for _ in data).ljust(ascwidth))
         # todo: unicode dump
         return "".join(items)
 
     chunksize = maxelemsperline * elemsize
-
-    ofh = open(args.output, "wb") if args.output else None
 
     while offset < endofs:
         fh.seek(offset)
@@ -106,12 +103,12 @@ def processstream(args, fh):
         if not chunk:
             break
 
-        if ofh:
-            ofh.write(chunk)
+        if args.output_stream:
+            args.output_stream.write(chunk)
         else:
             print(hexdump(offset, chunk))
 
-        if args.step:
+        if args.step is not None:
             offset += step
         else:
             offset += len(chunk)
@@ -151,16 +148,24 @@ def main():
     for key in ('offset', 'length', 'end', 'step', 'width'):
         if key in args and getattr(args, key) is not None:
             setattr(args, key, int(getattr(args, key), 0))
+
+    if args.step is not None and args.step <= 0:
+        parser.error('--step must be positive')
+    if args.width is not None and args.width <= 0:
+        parser.error('--width must be positive')
              
-    for fn in args.URLS:
-        if len(args.URLS)>1:
-            print("==> %s <==" % fn)
-        if fn.find("://") in (3,4,5):
-            with urlstream.open(fn) as fh:
-                processstream(args, fh)
-        else:
-            with open(fn, "rb") as fh:
-                processstream(args, fh)
+    from contextlib import ExitStack
+    with ExitStack() as stack:
+        args.output_stream = stack.enter_context(open(args.output, 'wb')) if args.output else None
+        for fn in args.URLS:
+            if len(args.URLS)>1 and not args.output:
+                print("==> %s <==" % fn)
+            if fn.find("://") in (3,4,5):
+                with urlstream.open(fn) as fh:
+                    processstream(args, fh)
+            else:
+                with open(fn, "rb") as fh:
+                    processstream(args, fh)
 
 if __name__ == '__main__':
     main()
