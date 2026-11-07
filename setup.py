@@ -9,11 +9,10 @@ setup(
     url="https://github.com/nlitsme/zipdump",
     author="Willem Hengeveld",
     author_email="itsme@xs4all.nl",
-    description="Analyze local or remote ZIP files and edit archive paths",
+    description="Analyze local or remote ZIP files and edit extraction paths",
     long_description=(
         "List or extract remote ZIP entries using HTTP byte ranges; inspect "
-        "PKZIP headers and add disk files with source-to-destination "
-        "path edits."
+        "PKZIP headers and apply path edits when extracting files."
     ),
     classifiers=[
         "Environment :: Console",
