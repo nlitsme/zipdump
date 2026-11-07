@@ -12,12 +12,88 @@ For instance:
 
     python3 zipdump.py -q http://appldnld.apple.com/ios10.0/031-64655-20160705-A371AD14-3E3F-11E6-A58B-C84C60941A1E/com_apple_MobileAsset_SoftwareUpdate/d75e3af423ae0308a8b9e0847292375ba02e3b11.zip
   
-`zipdump` needs pyton3.
+`zipdump` needs Python 3.7 or later.
 
 
 Or you could extract a specific file from lots of zips using:
 
     cat urllist | xargs zipdump -q --cat somefile.txt
+
+EXTRACTION PATH EDITING
+=======================
+
+`--map-path FROM=TO` (`-m FROM=TO`) rewrites a source path prefix to a destination prefix.
+It applies to `--extract` and `--save`. The direction is **archive path → disk path**.
+
+| Operation | Command | Result |
+| --- | --- | --- |
+| Extract and rename a tree | `zipdump archive.zip --extract -d out --map-path abc=xyz` | `abc/f` → `out/xyz/f` |
+| Extract only a selected tree | `zipdump archive.zip --save 'abc/*' -d out --map-path abc=xyz` | Only matching archive entries are selected |
+| Extract and remove a named base | `zipdump archive.zip --extract -d out --map-path base=.` | `base/abc/f` → `out/abc/f` |
+| Extract and remove one component | `zipdump archive.zip --extract -d out --strip 1` | `base/abc/f` → `out/abc/f` |
+| Rename one extracted file | `zipdump archive.zip --save abc/f --map-path abc/f=xyz/g` | `abc/f` → `xyz/g` |
+
+Rules match whole components at the start: `abc=xyz` matches `abc` and `abc/f`,
+but does not match `abcd/f` or `other/abc/f`. Unmatched names stay unchanged.
+Rules are repeatable; **the first match wins**, with no cascading. Put specific
+rules before broader rules. `.` means an empty prefix. The first `=` separates
+FROM and TO; quote the entire expression if it contains spaces.
+
+Selections such as `--save 'abc/*'` use the original archive name. Then redundant
+separators and `.` components are normalized, a mapping is applied, and finally
+`--strip N` (`-pN`, like `patch -pN`) removes N leading components.
+Both slash styles are recognized. `--raw` has no short alias; `-p` is reserved
+for stripping, and the previous `-j` alias is removed.
+The extraction destination is relative to `--outputdir` (default `.`).
+A file whose entire name is removed by stripping is skipped during extraction.
+
+Extraction continues to enforce the output-directory boundary, including
+symlink parents, unless `--allowdotdot` is explicitly used. Existing output
+names get numeric suffixes (`f-1.txt`, etc.); dangling symlinks count as existing
+names. Path editing does not rewrite symlink target contents. Extraction retains
+the existing behavior of skipping explicit directory records (empty directories
+are therefore not recreated).
+
+AUTOMATED TESTS
+===============
+
+Run from this directory:
+
+```sh
+./tests.sh
+# Equivalent:
+python3 -m unittest discover -s tests -t . -v
+# Only the former getpart.py / remote-archive cases:
+python3 getpart.py
+```
+
+Tests use the standard library's `unittest` and the original `genbadzip.py`
+`crcmod` dependency. They create their own archives in temporary directories. HTTP tests run a localhost server; no internet access or
+Apple firmware downloads are needed. If `urllib3` is installed, both HTTP
+transports are exercised; otherwise that optional transport is reported skipped.
+Install test dependencies with `python3 -m pip install '.[test]'`; use
+`'.[test,http]'` to include tests of the optional HTTP transport.
+
+Coverage includes all 161 hostile-path cases derived from `genbadzip.py`,
+symlink-parent escapes, long components, dangling symlink collisions, all three
+original `getpart.py` seek sequences, servers with and without byte ranges,
+remote signed data descriptors, stored/deflated data, ZipCrypto extraction,
+stdin input, long ZIP comments, nested listing, and extraction path edits.
+A sparse ZIP64 fixture places its central directory beyond 4 GiB while using
+very little physical storage; tests assert that remote extraction transfers
+less than 1 MiB. Fixtures are removed automatically.
+
+`genbadzip.py` retains the original `Writer`, `FileEnt`, `DirEnt`, `EODEnt`, and
+`Zipfile` implementations, encoding every ZIP field explicitly. The original
+lambda callbacks are retained and invoked immediately by the generating loops
+and tests. Its original `crcmod` dependency is retained. A regression checks
+that the combined hostile archive is byte for
+byte identical to the original `oldmakezip()` output.
+
+The hostile-path tests exercise the original generator. The standard library's
+`zipfile` appears only in tests, as an independent producer/reader to check
+interoperability; it is not used to implement the generator or the tool.
+`urlstream.py` and `urlstream3.py` retain usage examples in their module docstrings.
 
 COMMANDLINE OPTIONS
 ===================
@@ -40,7 +116,8 @@ COMMANDLINE OPTIONS
  * `--httptrace`       print out all http traffic.
 
  * `--extract`         Extract all files to the `outputdir`, optionally stripping leading parts of the filename
-   * `--strip STRIP`     strip N initial parts from pathnames before saving
+   * `--strip N`, `-pN`  strip N leading components after path mapping
+   * `--map-path FROM=TO`, `-m FROM=TO`  rewrite a source path prefix
    * `--preserve`        preserve permissions and timestamps
    * `--allowdotdot`     allow paths to walk outside of the output directory.
 
@@ -64,7 +141,7 @@ TODO
 
  * add option to save a specific entry by index, or offset into the file.
      * this would be useful when an archive contains an entry with a difficult to type name.
- * add option to save an entry by name to a differently named file.
+ * DONE rename entries with `--map-path FROM=TO`.
  * DONE by default sanitize filenames before use, with option to disable sanitation.
  * DONE currently XTRA is printed only when specifying --dumpraw, i would like to see this
    parsed and printed with --verbose.
