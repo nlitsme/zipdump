@@ -2,7 +2,10 @@
 urlstream wraps an urlrequest in a stream-like object, which supports read, seek and 'with'.
 An urlstream object can be used as a drop in replacement for file.open.
 
-Works with python2 and python3
+Seekable read-only HTTP stream using byte ranges when available.
+
+Servers without byte-range support are downloaded once into a temporary file
+unless require_ranges=True. Set read_ahead=False for exact bounded reads.
 
 Usage:
 
@@ -13,257 +16,266 @@ Usage:
 
 (C) 2016 Willem Hengeveld  <itsme@xs4all.nl>
 """
-import sys
-import re
-from errno import EINVAL, ENOENT
-from os import SEEK_SET, SEEK_CUR, SEEK_END
+import base64
+import errno
 import http.client
+import io
+import os
+import re
+import sys
+import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
 
-# python2/python3 compatibility
-if sys.version_info[0] == 3:
-    import urllib.request
-    from urllib.request import Request
-    urllib2 = urllib.request
-
-    import urllib.parse
-    urllib2.quote = urllib.parse.quote
-else:
-    import urllib2
-    from urllib2 import Request
-
-# add urlopen method to request object, so later we don't need
-# to explicitly know the name of the urllib2 module.
-Request.urlopen = urllib2.urlopen
-
-# set this to True when debugging this module
 debuglog = False
-g_nretries = 100
-
-def open(url, mode=None, trace=False, headers=None):
-    """
-    Use urlstream.open for doing a simple request, without customizing request headers
-
-    'mode' is ignored, it is there to be argument compatible with file.open()
-    """
-
-    if headers is None:
-        headers = {}
-
-    handlers = []
-    if trace:
-        handlers.append(urllib.request.HTTPSHandler(debuglevel=1))
-
-    # support basic http authentication
-    m = re.match(r'(\w+://)([^/]+?)(?::([^/]+))?@(.*)', url)
-    if m:
-        url = m.group(1)+m.group(4)
-        authinfo = urllib2.HTTPPasswordMgrWithDefaultRealm()
-        authinfo.add_password(None, url, m.group(2), m.group(3))
-        handlers.append(
-            urllib2.HTTPBasicAuthHandler(authinfo)
-        )
-    if handlers:
-        urllib2.install_opener(urllib2.build_opener(*handlers))
-
-    # todo: only re-encode when the url does not have '%xx' chars in it.
-    m = re.match(r'^(\S+?://)(.*?)(\?.*)?$', url)
-    if not m:
-        print("unrecognized url: %s" % url)
-        return
-    protocol = m.group(1)
-    basepath = urllib2.quote(m.group(2))
-    query = m.group(3) or ""
-    return urlstream(Request(protocol + basepath + query, headers=headers))
+g_nretries = 3
 
 
-class urlstream(object):
-    """ Urlstream requests chunks from a web resource as directed by read + seek requests """
-    def __init__(self, req):
-        """ Construct a urlstream object given a urllib.Request object. """
-        self.req = req
+def normalize_url(url, headers=None):
+    """Quote a raw path without double-quoting existing percent escapes."""
+    headers = dict(headers or {})
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme not in ('http', 'https') or not parts.netloc:
+        raise ValueError('expected an http:// or https:// URL')
+    if parts.username is not None:
+        password = parts.password or ''
+        credentials = '%s:%s' % (urllib.parse.unquote(parts.username),
+                                  urllib.parse.unquote(password))
+        authorization = 'Basic ' + base64.b64encode(credentials.encode('utf-8')).decode('ascii')
+        if not any(k.lower() == 'authorization' for k in headers):
+            headers['Authorization'] = authorization
+    if not any(k.lower() == 'accept-encoding' for k in headers):
+        headers['Accept-Encoding'] = 'identity'
+    netloc = parts.netloc.rsplit('@', 1)[-1]
+    path = urllib.parse.quote(parts.path, safe="/%:@!$&'()*+,;=-._~")
+    return urllib.parse.urlunsplit((parts.scheme, netloc, path, parts.query, parts.fragment)), headers
+
+
+class RangeNotSupportedError(OSError):
+    """A strict-range caller must not fall back to a full download."""
+
+
+class RangeStream(io.IOBase):
+    """Common HTTP range, EOF, buffering, and full-response fallback logic."""
+
+    def __init__(self, *, require_ranges=False, read_ahead=True):
+        self.require_ranges = require_ranges
+        self.read_ahead = read_ahead
         self.absolutepos = 0
+        self.buffer = b''
+        self.bufferstart = 0
+        self.contentLength = None
+        self._whole = None
+        self._closed = False
 
-        self.buffer = None
-        self.bufferstart = None    # position of start of buffer
+    def _request(self, range_header):
+        """Return an open response with .status, .headers, .read, and .close."""
+        raise NotImplementedError
 
-        if debuglog:
-            print("URL: %s" % req.get_full_url())
+    @staticmethod
+    def _close_response(response):
+        response.close()
+        if hasattr(response, 'release_conn'):
+            response.release_conn()
 
-    def clearrange(self):
-        """ Remove Range header from request. """
-        if hasattr(self.req, 'remove_header'):
-            # python3
-            self.req.remove_header('Range')
-        else:
-            # python2
-            self.req.headers.pop('Range', None)
-
-    def next(self, size):
-        """ Download next chunk. """
-        # Retrieve anywhere between 64k and 1M byte
-        if size is not None:
-            size = min(max(size, 0x10000), 0x100000)
-
-        if self.absolutepos is None:
-            self.req.headers['Range'] = "bytes=-0"
-        elif self.absolutepos < 0:
-            # relative to the end of the file
-            self.req.headers['Range'] = "bytes=%d" % self.absolutepos
-        elif size is None:
-            # open ended range
-            self.req.headers['Range'] = "bytes=%d-" % (self.absolutepos)
-        else:
-            # fixed absolute range
-            self.req.headers['Range'] = "bytes=%d-%d" % (self.absolutepos, self.absolutepos+size-1)
-
-
-        if debuglog: print("next: ", self.req.headers['Range'])
-
+    def _fetch(self, start, size):
+        """Fetch a bounded range or cache a full response if ranges are ignored."""
+        request_range = 'bytes=%d-%d' % (start, start + size - 1)
+        last_error = None
         for _ in range(g_nretries):
+            response = None
             try:
-                f = self.doreq('GET')
+                response = self._request(request_range)
+                status = getattr(response, 'status', getattr(response, 'code', None))
                 if debuglog:
-                    print("next-response:", f.headers)
-
-                # note: Content-Range header has actual resulting range.
-                # the format of the Content-Range header:
-                #
-                # Content-Range: bytes (\d+)-(\d+)/(\d+)
-                #
-                if self.absolutepos is None or self.absolutepos < 0:
-                    crange = f.headers.get('Content-Range')
-                    if crange:
-                        m = re.match(r'bytes\s+(\d+)-', crange)
-                        if m:
-                            self.absolutepos = int(m.group(1))
-
-                if f.code==416:
-                    # outside of content range -> return empty
-                    return None
-
-                return f.read()
-            except http.client.IncompleteRead as e:
-                print("retrying -", e)
-
-    def read(self, size=None):
-        """ Read bytes from stream. """
-        if size is None:
-            if self.absolutepos==0:
-                self.clearrange()
-                if debuglog: print("read: entire file")
-                for _ in range(g_nretries):
+                    print('%s -> %s %s' % (request_range, status, response.headers), file=sys.stderr)
+                if status == 416:
+                    match = re.fullmatch(r'bytes\s+\*/(\d+)', response.headers.get('Content-Range', ''))
+                    if match:
+                        self.contentLength = int(match.group(1))
+                    return b''
+                if status == 200:
+                    if self.require_ranges:
+                        raise RangeNotSupportedError(
+                            'server ignored byte range; full download refused'
+                        )
+                    whole = tempfile.TemporaryFile()
                     try:
-                        f = self.doreq('GET')
-                        if debuglog:
-                            print("read-response:", f.headers)
-                        return f.read()
-                    except http.client.IncompleteRead as e:
-                        print("retrying -", e)
+                        while True:
+                            chunk = response.read(0x100000)
+                            if not chunk:
+                                break
+                            whole.write(chunk)
+                        self.contentLength = whole.tell()
+                        self.buffer = b''
+                        self._whole = whole
+                        whole.seek(start)
+                        return whole.read(size)
+                    except Exception:
+                        whole.close()
+                        raise
+                if status != 206:
+                    raise OSError('HTTP status %s' % status)
+                encoding = response.headers.get('Content-Encoding', 'identity')
+                if encoding.lower() != 'identity':
+                    raise OSError('unexpected Content-Encoding: %s' % encoding)
+                match = re.fullmatch(r'bytes\s+(\d+)-(\d+)/(\d+|\*)',
+                                     response.headers.get('Content-Range', ''))
+                if not match or int(match.group(1)) != start:
+                    raise OSError('invalid Content-Range for %s' % request_range)
+                end = int(match.group(2))
+                if end < start or end >= start + size:
+                    raise OSError('invalid Content-Range end for %s' % request_range)
+                if match.group(3) != '*':
+                    length = int(match.group(3))
+                    if self.contentLength is not None and length != self.contentLength:
+                        raise OSError('remote file changed size during reading')
+                    self.contentLength = length
+                wanted = end - start + 1
+                chunks = []
+                while wanted:
+                    chunk = response.read(wanted)
+                    if not chunk:
+                        raise http.client.IncompleteRead(b''.join(chunks), end - start + 1)
+                    chunks.append(chunk)
+                    wanted -= len(chunk)
+                return b''.join(chunks)
+            except RangeNotSupportedError:
+                raise
+            except (http.client.IncompleteRead, ConnectionError, TimeoutError,
+                    urllib.error.URLError, OSError) as exc:
+                last_error = exc
+                if debuglog:
+                    print('retrying: %s' % exc, file=sys.stderr)
+            finally:
+                if response is not None:
+                    self._close_response(response)
+        raise last_error
 
-            # read until end of file
-            data = self.next(None)
+    def _size(self):
+        if self.contentLength is None:
+            self._fetch(0, 1)
+        if self.contentLength is None:
+            raise OSError('server did not provide the resource size')
+        return self.contentLength
+
+    def read(self, size=-1):
+        if self._closed:
+            raise ValueError('I/O operation on closed stream')
+        if size is None:
+            size = -1
+        if size == 0:
+            return b''
+        if size < -1:
+            raise ValueError('negative read length')
+        if self._whole is not None:
+            self._whole.seek(self.absolutepos)
+            data = self._whole.read(size)
             self.absolutepos += len(data)
             return data
-
-        # read chunk until size bytes received
-        data = b""
-        while size > 0:
-            if self.buffer is None:
-                self.buffer = self.next(size)
+        blocks = []
+        remaining = size
+        while remaining != 0:
+            if self.contentLength is not None and self.absolutepos >= self.contentLength:
+                break
+            index = self.absolutepos - self.bufferstart
+            if index < 0 or index >= len(self.buffer):
+                want = self._read_size(remaining)
+                if self.contentLength is not None:
+                    want = min(want, self.contentLength - self.absolutepos)
                 self.bufferstart = self.absolutepos
-            if self.buffer is None:
-                return data
-            slicestart = self.absolutepos - self.bufferstart
-            want = min(size, len(self.buffer)-slicestart)
-            sliceend = slicestart+want
-            data += self.buffer[slicestart:sliceend]
-            if sliceend == len(self.buffer):
-                self.buffer = None
-                self.bufferstart = None
+                self.buffer = self._fetch(self.absolutepos, want)
+                if self._whole is not None:
+                    self._whole.seek(self.absolutepos)
+                    data = self._whole.read(remaining)
+                    self.absolutepos += len(data)
+                    blocks.append(data)
+                    break
+                if not self.buffer:
+                    break
+                index = 0
+            count = len(self.buffer) - index
+            if remaining > 0:
+                count = min(count, remaining)
+            blocks.append(self.buffer[index:index + count])
+            self.absolutepos += count
+            if remaining > 0:
+                remaining -= count
+        return b''.join(blocks)
 
-            self.absolutepos += want
-            size -= want
+    def _read_size(self, remaining):
+        if remaining <= 0:
+            return 0x100000
+        minimum = 0x10000 if self.read_ahead else 0
+        return min(max(remaining, minimum), 0x100000)
 
-        return data
-
-    def seek(self, size, whence=SEEK_SET):
-        """ Seek to a different offset. """
-        if debuglog: print("seek", size, whence)
-        if whence == SEEK_SET and size>=0:
-            self.absolutepos = size
-        elif whence == SEEK_CUR:
-            self.absolutepos += size
-        elif whence == SEEK_END and size<=0:
-            # note: use None to indicate relative to end,
-            # to avoid ambiguity with SET:0
-            self.absolutepos = size if size<0 else None
+    def seek(self, offset, whence=os.SEEK_SET):
+        if self._closed:
+            raise ValueError('I/O operation on closed stream')
+        if whence == os.SEEK_SET:
+            newpos = offset
+        elif whence == os.SEEK_CUR:
+            newpos = self.absolutepos + offset
+        elif whence == os.SEEK_END:
+            newpos = self._size() + offset
         else:
-            raise IOError(EINVAL, "Invalid seek arguments")
-
-        if self.buffer and not self.bufferstart <= self.absolutepos < self.bufferstart+len(self.buffer):
-            self.buffer = None
-            self.bufferstart = None
-        return self.absolutepos
+            raise OSError(errno.EINVAL, 'invalid whence')
+        if newpos < 0:
+            raise OSError(errno.EINVAL, 'negative seek position')
+        self.absolutepos = newpos
+        return newpos
 
     def tell(self):
-        """ Return the current absolute position. """
-        if self.absolutepos is not None and self.absolutepos>=0:
-            if debuglog: print("tell -> ", self.absolutepos)
-            return self.absolutepos
+        return self.absolutepos
 
-        self.clearrange()
+    def readable(self):
+        return True
 
-        self.contentLength = None
-        self.req.headers['Range'] = "bytes=0-0"
-        rsp = self.doreq('GET')
-        if r := rsp.headers.get('content-range'):
-            i = r.find('/')
-            if i!=-1:
-                self.contentLength = int(r[i+1:])
-        elif r := rsp.headers.get('content-length'):
-            self.contentLength = int(r)
+    def seekable(self):
+        return True
 
-        if self.contentLength is not None:
-            if self.absolutepos is None:
-                self.absolutepos = 0
-            self.absolutepos += self.contentLength
-            return self.absolutepos
-        raise Exception("no content-range")
+    def close(self):
+        if not self._closed:
+            if self._whole is not None:
+                self._whole.close()
+            self._closed = True
+        super().close()
 
-    def doreq(self, method):
-        """
-        Do the actual http request, translating 404 into ENOENT.
 
-        returns a httplib.HTTPResponse object
-        """
-        lasterr = None
-        self.req.get_method = lambda: method
-        for _ in range(g_nretries):
-            try:
-                return self.req.urlopen()
-            except ConnectionError as err:
-                if debuglog:
-                    print("retrying", err)
-                lasterr = err
-            except urllib2.HTTPError as err:
-                if err.code==404:
-                    raise IOError(ENOENT, "Not found")
-                if err.code==416:
-                    if debuglog:
-                        print("status 416")
-                    # outside of content range -> return empty
-                    return err.fp
-                raise
-            except urllib.error.URLError as err:
-                if debuglog:
-                    print("retrying", err)
-                lasterr = err
+class urlstream(RangeStream):
+    """urllib.request transport; accepts an existing urllib Request."""
 
-        raise lasterr
+    def __init__(self, req, trace=False, *, require_ranges=False,
+                 read_ahead=True):
+        super().__init__(require_ranges=require_ranges, read_ahead=read_ahead)
+        self.req = req
+        handlers = [urllib.request.HTTPHandler(debuglevel=int(trace)),
+                    urllib.request.HTTPSHandler(debuglevel=int(trace))]
+        self.opener = urllib.request.build_opener(*handlers)
 
-    # for supporting 'with'
-    def __enter__(self):
-        return self
+    def _request(self, range_header):
+        headers = dict(self.req.header_items())
+        headers['Range'] = range_header
+        req = urllib.request.Request(self.req.full_url, headers=headers)
+        try:
+            return self.opener.open(req, timeout=30)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                exc.close()
+                raise FileNotFoundError(errno.ENOENT, 'not found', req.full_url)
+            if exc.code == 416:
+                return exc
+            raise
 
-    def __exit__(self, type, value, traceback):
-        pass
+
+def open(url, mode=None, trace=False, headers=None, *, require_ranges=False,
+         read_ahead=True):
+    """Open an HTTP URL as a seekable binary stream."""
+    if mode not in (None, 'r', 'rb'):
+        raise ValueError('urlstream is read-only')
+    url, headers = normalize_url(url, headers)
+    return urlstream(
+        urllib.request.Request(url, headers=headers), trace=trace,
+        require_ranges=require_ranges, read_ahead=read_ahead,
+    )
